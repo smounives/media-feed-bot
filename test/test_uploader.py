@@ -251,3 +251,145 @@ async def test_cache_media_photosize_tuple_uses_largest(monkeypatch):
         mediafilename="img.jpg",
         defaults={"file_id": "large"},
     )
+
+
+@pytest.mark.asyncio
+async def test_invalidate_cached_media_deletes_keys_and_file_ids(monkeypatch):
+    from biliparser.channel.telegram.uploader import invalidate_cached_media
+
+    delete_mock = AsyncMock()
+    filter_calls: list[dict] = []
+
+    def fake_filter(**kwargs):
+        filter_calls.append(kwargs)
+        return MagicMock(delete=delete_mock)
+
+    monkeypatch.setattr(
+        "biliparser.channel.telegram.uploader.TelegramFileCache.filter",
+        fake_filter,
+    )
+
+    await invalidate_cached_media(
+        filenames=["video.mp4"],
+        media=["stale-file-id", "https://example.com/video.mp4", Path("/tmp/local.mp4"), ""],
+    )
+
+    assert len(filter_calls) == 2
+    assert set(filter_calls[0]["mediafilename__in"]) == {
+        "video.mp4",
+        "document:video.mp4",
+        "video_merged.mp4",
+        "document:video_merged.mp4",
+    }
+    assert filter_calls[1] == {"file_id__in": ["stale-file-id"]}
+    assert delete_mock.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_bad_request_invalidates_stale_file_id_and_retries_without_cache(monkeypatch, tmp_path):
+    from telegram.error import BadRequest
+
+    import biliparser.uploader.queue as queue_module
+    from biliparser.channel.telegram.uploader import TelegramUploadQueueManager, TelegramUploadTask
+
+    class DummyLock:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    class DummyRedisCache:
+        def lock(self, key, timeout):
+            return DummyLock()
+
+    monkeypatch.setattr(queue_module, "RedisCache", DummyRedisCache)
+
+    local_video = tmp_path / "video.mp4"
+    local_video.write_bytes(b"video-bytes")
+
+    prepare_calls: list[tuple[bool, bool]] = []
+
+    async def fake_get_media_for_content(
+        content: ParsedContent,
+        *,
+        compression: bool = True,
+        media_check_ignore: bool = False,
+        no_media: bool = False,
+        cache_lookup=None,
+        progress_callback=None,
+        cancel_event=None,
+    ):
+        assert content.media is not None
+        prepare_calls.append((content.media.need_download, cache_lookup is None))
+        if cache_lookup is not None:
+            cached = await cache_lookup(content.media.filenames[0])
+            if cached:
+                return [cached], None
+        return [local_video], None
+
+    monkeypatch.setattr(queue_module, "get_media_for_content", fake_get_media_for_content)
+
+    invalidate_mock = AsyncMock()
+    monkeypatch.setattr("biliparser.channel.telegram.uploader.invalidate_cached_media", invalidate_mock)
+
+    url = "https://example.com/video"
+    initial_content = ParsedContent(
+        url=url,
+        author=Author(),
+        media=MediaInfo(urls=["https://cdn.example.com/video.mp4"], type="video", filenames=["video.mp4"]),
+    )
+    fresh_content = ParsedContent(
+        url=url,
+        author=Author(),
+        media=MediaInfo(
+            urls=["https://cdn.example.com/video.mp4"],
+            type="video",
+            filenames=["video.mp4"],
+            need_download=False,
+        ),
+    )
+
+    registry = ProviderRegistry()
+    registry.parse = AsyncMock(return_value=[fresh_content])
+
+    manager = TelegramUploadQueueManager(
+        registry=registry,
+        constraints=_media_constraints(),
+    )
+    monkeypatch.setattr(manager, "_cache_lookup", AsyncMock(return_value="stale-file-id"))
+
+    uploaded_media: list[list] = []
+
+    async def fake_do_upload(upload_task: TelegramUploadTask):
+        uploaded_media.append(list(upload_task.media))
+        if len(uploaded_media) == 1:
+            raise BadRequest("Wrong file identifier/http url specified")
+        return MagicMock()
+
+    do_cache = AsyncMock()
+    monkeypatch.setattr(manager, "_do_upload", fake_do_upload)
+    monkeypatch.setattr(manager, "_do_cache", do_cache)
+
+    message = MagicMock()
+    task = TelegramUploadTask(
+        user_id=1,
+        context=message,
+        message=message,
+        parsed_content=initial_content,
+        media=[],
+        mediathumb=None,
+        urls=[url],
+    )
+    manager.active_tasks[task.user_id] = {task.task_id: task}
+
+    await manager._process_upload(task)
+
+    assert prepare_calls == [(False, False), (True, True)]
+    assert uploaded_media == [["stale-file-id"], [local_video]]
+    invalidate_mock.assert_awaited_once_with(["video.mp4"], ["stale-file-id"])
+    assert task.skip_cache is True
+    assert task.force_download is True
+    registry.parse.assert_awaited_once()
+    do_cache.assert_awaited_once()
+    assert not local_video.exists()

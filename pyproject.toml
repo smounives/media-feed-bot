@@ -21,10 +21,12 @@ dependencies = [
     "orjson",
     "httpx[http2]",
     "discord-py>=2.3",
+    "yt-dlp[default]",
+    "curl-cffi",
 ]
-name = "telegram-bili-feed-helper"
-version = "0.1.0"
-description = ""
+name = "media-feed-bot"
+version = "0.2.0"
+description = "Media Feed Bot — Universal video & audio link parser bot for Telegram/Discord powered by Bilibili native parser and yt-dlp"
 readme = "README.md"
 
 [dependency-groups]

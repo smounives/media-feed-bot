@@ -6,7 +6,11 @@ UploadQueueManager: 抽象基类，提供队列/worker/重试骨架，平台相�
 """
 
 import asyncio
+import inspect
+import threading
 from abc import ABC, abstractmethod
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -16,10 +20,25 @@ import httpx
 
 from ..model import MediaConstraints, ParsedContent
 from ..provider import ProviderRegistry
-from ..provider.bilibili.api import CACHES_TIMER
 from ..storage.cache import RedisCache
 from ..utils import logger
 from .download import cleanup_medias, get_media_for_content
+
+_UPLOAD_LOCK_TIMEOUT = 3600
+
+
+@asynccontextmanager
+async def _safe_upload_lock(key: str, timeout_seconds: int = _UPLOAD_LOCK_TIMEOUT) -> AsyncIterator[Any]:
+    """Acquire Redis upload lock and ignore expiry errors during release."""
+    lock = RedisCache().lock(key, timeout=timeout_seconds)
+    await lock.__aenter__()
+    try:
+        yield lock
+    finally:
+        try:
+            await lock.__aexit__(None, None, None)
+        except Exception as err:
+            logger.warning(f"释放上传锁时忽略异常 ({key}): {err}")
 
 
 @dataclass
@@ -34,8 +53,16 @@ class UploadTask:
     urls: list[str]
     task_type: str = "parse"
     fetch_mode: str | None = None
+    extra: dict | None = None
     task_id: str = field(default_factory=lambda: uuid4().hex)
     cancelled: bool = False
+    cancel_event: threading.Event = field(default_factory=threading.Event, repr=False)
+    skip_cache: bool = False
+    force_download: bool = False
+
+    async def report_progress(self, text: str, *, force: bool = False) -> None:
+        """Report human-readable stage progress (implemented by channel subclasses)."""
+        return
 
 
 class UploadQueueManager(ABC):
@@ -75,7 +102,15 @@ class UploadQueueManager(ABC):
     async def _do_cache(self, content: ParsedContent, result: Any) -> None:
         """将平台响应中的媒体标识缓存起来"""
 
-    # ── 可 override 的错误处理 ────────────────────────────────────────────────
+    # ── 可 override 的生命周期/错误处理钩子 ─────────────────────────────────────
+
+    async def _on_task_cancelled(self, task: UploadTask) -> None:
+        """任务被取消后的清理钩子。"""
+        return
+
+    async def _on_task_aborted(self, task: UploadTask, err: Exception | None = None) -> None:
+        """任务彻底失败放弃后的清理钩子。"""
+        return
 
     async def _handle_upload_error(self, err: Exception, task: UploadTask, attempt: int, max_retries: int) -> bool:
         """处理上传错误，返回 True 表示应重试，False 表示放弃。子类可 override 处理平台特定异常。"""
@@ -96,7 +131,7 @@ class UploadQueueManager(ABC):
                 logger.warning(f"用户 {task.user_id} 的任务数已达上限 ({self.max_user_tasks})，丢弃新任务")
                 return
             for existing_task in user_tasks.values():
-                if existing_task.urls == task.urls:
+                if existing_task.urls == task.urls and existing_task.task_type == task.task_type:
                     logger.info(f"用户 {task.user_id} 提交了重复的任务，忽略")
                     return
             self.active_tasks[task.user_id][task.task_id] = task
@@ -108,13 +143,20 @@ class UploadQueueManager(ABC):
     async def cancel_user_tasks(self, user_id: int) -> int:
         async with self._lock:
             cancelled_count = 0
+            if user_id in self.active_tasks:
+                for active_task in self.active_tasks[user_id].values():
+                    active_task.cancelled = True
+                    active_task.cancel_event.set()
             if user_id in self.processing_tasks:
                 for task in self.processing_tasks[user_id].values():
                     task.cancel()
                     cancelled_count += 1
                 del self.processing_tasks[user_id]
             if user_id in self.active_tasks:
-                cancelled_count += len(self.active_tasks[user_id])
+                # Avoid double-counting tasks that are both in active_tasks and processing_tasks
+                cancelled_count = max(cancelled_count, len(self.active_tasks[user_id]))
+                for queued_task in list(self.active_tasks[user_id].values()):
+                    await self._on_task_cancelled(queued_task)
                 del self.active_tasks[user_id]
             if cancelled_count > 0:
                 logger.info(f"用户 {user_id} 手动取消了 ({cancelled_count} 个任务)")
@@ -127,7 +169,23 @@ class UploadQueueManager(ABC):
 
     # ── Worker 生命周期 ───────────────────────────────────────────────────────
 
+    async def _cleanup_stale_locks(self) -> None:
+        try:
+            cache = RedisCache()
+            if hasattr(cache, "scan_iter"):
+                stale = [key async for key in cache.scan_iter("upload_lock:*")]
+                if stale:
+                    await cache.delete(*stale)
+                    logger.info(f"清理了 {len(stale)} 个遗留上传锁")
+            elif hasattr(cache, "cache") and isinstance(cache.cache, dict):
+                stale = [k for k in list(cache.cache) if isinstance(k, str) and k.startswith("upload_lock:")]
+                for k in stale:
+                    await cache.delete(k)
+        except Exception as err:
+            logger.warning(f"清理遗留上传锁失败: {err}")
+
     async def start_workers(self) -> None:
+        await self._cleanup_stale_locks()
         for i in range(self.max_workers):
             worker = asyncio.create_task(self._worker(i))
             self.workers.append(worker)
@@ -193,13 +251,15 @@ class UploadQueueManager(ABC):
             if success:
                 return
             if attempt < MAX_RETRIES and not await self._retry_parse_url(task):
+                await self._on_task_aborted(task, RuntimeError("重新解析链接失败"))
                 break
 
     async def _retry_parse_url(self, task: UploadTask) -> bool:
         """重新解析 URL，使用构造时注入的 registry"""
         try:
             logger.info(f"任务 {task.task_id[:8]} 正在重新解析 URL: {task.parsed_content.url}")
-            results = await self.registry.parse([task.parsed_content.url], self.constraints)
+            target_url = task.parsed_content.source_url or task.parsed_content.url
+            results = await self.registry.parse([target_url], self.constraints, extra=task.extra)
             if results and not isinstance(results[0], Exception):
                 task.parsed_content = results[0]
                 return True
@@ -209,19 +269,53 @@ class UploadQueueManager(ABC):
             logger.exception(f"任务 {task.task_id[:8]} 重新解析时发生异常: {e}")
             return False
 
+    async def _prepare_task_media(self, task: UploadTask) -> tuple[list, Path | str | None, list[Path]]:
+        f = task.parsed_content
+        if task.force_download and f.media is not None:
+            f.media.need_download = True
+        cache_lookup = None if task.skip_cache else self._cache_lookup
+        is_fetch_task = task.task_type == "fetch"
+        no_media = is_fetch_task and task.fetch_mode == "cover"
+        compression = not is_fetch_task
+
+        if f.provider and f.provider != "bilibili":
+            provider = self.registry.get_provider(f.provider)
+            if provider is not None:
+                kwargs: dict[str, Any] = {
+                    "cache_lookup": cache_lookup,
+                    "no_media": no_media,
+                    "compression": compression,
+                    "progress_callback": task.report_progress,
+                    "cancel_event": task.cancel_event,
+                }
+                sig = inspect.signature(provider.prepare_media)
+                has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+                supported_kwargs = kwargs if has_var_kw else {k: v for k, v in kwargs.items() if k in sig.parameters}
+                prepared = await provider.prepare_media(
+                    f,
+                    self.constraints,
+                    **supported_kwargs,
+                )
+                return prepared.files, prepared.thumbnail, prepared.cleanup_paths
+
+        media, mediathumb = await get_media_for_content(
+            f,
+            compression=compression,
+            media_check_ignore=is_fetch_task,
+            no_media=no_media,
+            cache_lookup=cache_lookup,
+            progress_callback=task.report_progress,
+            cancel_event=task.cancel_event,
+        )
+        return media, mediathumb, []
+
     async def _try_upload_once(self, task: UploadTask, attempt: int, max_retries: int) -> bool:
         f = task.parsed_content
         medias: list[Path | str] = []
         try:
-            async with RedisCache().lock(f.url, timeout=2 * CACHES_TIMER["LOCK"]):
-                is_fetch_task = task.task_type == "fetch"
-                media, mediathumb = await get_media_for_content(
-                    f,
-                    compression=not is_fetch_task,
-                    media_check_ignore=is_fetch_task,
-                    no_media=is_fetch_task and task.fetch_mode == "cover",
-                    cache_lookup=self._cache_lookup,
-                )
+            async with _safe_upload_lock(f"upload_lock:{f.url}"):
+                media, mediathumb, extra_cleanup = await self._prepare_task_media(task)
+                medias.extend(extra_cleanup)
 
                 # 无媒体时用 thumbnail 代替（仅图片类型）
                 if not media and mediathumb and f.media and f.media.type not in ["video", "audio"]:
@@ -232,7 +326,7 @@ class UploadQueueManager(ABC):
                 task.mediathumb = mediathumb
 
                 # 收集所有需要在 finally 中清理的本地文件
-                medias.extend(m for m in media if isinstance(m, Path))
+                medias.extend(m for m in task.media if isinstance(m, Path))
                 if isinstance(mediathumb, Path):
                     medias.append(mediathumb)
 
@@ -242,8 +336,15 @@ class UploadQueueManager(ABC):
                 logger.info(f"任务 {task.task_id[:8]} 上传成功 (尝试 {attempt}/{max_retries})")
                 return True
 
+        except asyncio.CancelledError:
+            task.cancelled = True
+            task.cancel_event.set()
+            await self._on_task_cancelled(task)
+            raise
         except Exception as err:
             should_retry = await self._handle_upload_error(err, task, attempt, max_retries)
+            if not should_retry or attempt >= max_retries:
+                await self._on_task_aborted(task, err)
             return not should_retry
         finally:
             cleanup_medias(medias)

@@ -112,7 +112,7 @@ class Read(Feed):
             article_content = cv_content.get("readInfo").get("content")
             if not telegraph.get_access_token():
                 logger.info("creating_account")
-                result = await telegraph.create_account("bilifeedbot", "bilifeedbot", "https://t.me/bilifeedbot")
+                result = await telegraph.create_account("media-feed-bot", "Media Feed Bot", "https://github.com/smounives/media-feed-bot")
                 logger.info(f"Telegraph create_account: {result}")
             try:
                 article = orjson.loads(article_content)

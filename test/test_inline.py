@@ -157,3 +157,57 @@ async def test_video_inline_looks_up_merged_cache_name(monkeypatch):
     assert looked_up == ["CID-1-30080.m4s", "CID-1-30080_merged.mp4"]
     assert isinstance(primary[0], InlineQueryResultCachedVideo)
     assert isinstance(fallback[0], InlineQueryResultVideo)
+
+
+@pytest.mark.asyncio
+async def test_answer_inline_falls_back_to_article_when_url_rejected():
+    from telegram import InlineQueryResultArticle, InputTextMessageContent
+
+    inline_query = AsyncMock()
+    inline_query.answer = AsyncMock(
+        side_effect=[
+            BadRequest("Wrong file identifier/HTTP URL specified"),
+            BadRequest("WEBPAGE_MEDIA_EMPTY"),
+            None,
+        ]
+    )
+    primary = [object()]
+    fallback = [object()]
+    article = [
+        InlineQueryResultArticle(
+            id="art1",
+            title="Video",
+            input_message_content=InputTextMessageContent("caption"),
+        )
+    ]
+
+    await answer_inline_query(inline_query, primary, fallback=fallback, article_fallback=article)
+
+    assert inline_query.answer.await_count == 3
+    assert inline_query.answer.await_args_list[2].args[0] is article
+
+
+@pytest.mark.asyncio
+async def test_inline_ytdlp_without_thumbnail_falls_back_to_article_not_mp4_thumb(monkeypatch):
+    from telegram import InlineQueryResultArticle
+
+    monkeypatch.setattr("biliparser.channel.telegram.inline.get_cached_media_file_id", AsyncMock(return_value=None))
+    content = ParsedContent(
+        url="https://example.com/v",
+        title="No Thumb",
+        author=Author(name="Creator"),
+        content="demo",
+        media=MediaInfo(
+            urls=["https://example.com/v"],
+            type="video",
+            thumbnail="",
+            filenames=["v.mp4"],
+            fallback_url="https://cdn.example.com/v.mp4",
+        ),
+        provider="ytdlp",
+    )
+
+    primary, fallback = await build_media_inline_results(content, "caption")
+    assert len(primary) == 1
+    assert isinstance(primary[0], InlineQueryResultArticle)
+    assert primary == fallback

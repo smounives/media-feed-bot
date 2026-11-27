@@ -145,9 +145,9 @@ class Video(Feed):
             if not result and video_result["data"]["durl"][0].get("backup_url", None):
                 backup_urls = video_result["data"]["durl"][0]["backup_url"]
                 for item in backup_urls:
-                    url = item
-                    result, item = await self.test_url_status_code(item, self.url)
+                    result, tested_url = await self.test_url_status_code(item, self.url)
                     if result:
+                        url = tested_url
                         break
             if result:
                 self.mediacontent = video_result
@@ -199,10 +199,21 @@ class Video(Feed):
         stream_dimensions = {}
         for rv in dash_info.get("video", []):
             stream_dimensions[(rv.get("id"), rv.get("codecs", ""))] = (rv.get("width", 0), rv.get("height", 0))
+
+        async def _pick_stream_url(stream) -> tuple[int, str]:
+            candidates = [stream.url, *(getattr(stream, "backup_url", None) or [])]
+            for candidate in candidates:
+                if not candidate:
+                    continue
+                size, tested = await self.test_url_status_code(candidate, self.url)
+                if size:
+                    return size, tested
+            return 0, stream.url
+
         audio_url = None
         audio_size = 0
         for audio_stream in audio_streams:
-            audio_size, audio_stream.url = await self.test_url_status_code(audio_stream.url, self.url)
+            audio_size, audio_stream.url = await _pick_stream_url(audio_stream)
             if audio_size:
                 audio_url = audio_stream.url
                 break
@@ -212,7 +223,7 @@ class Video(Feed):
         size_limit = int(os.environ.get("VIDEO_SIZE_LIMIT", max_size))
         dash_duration = dash_info.get("duration", 0)
         for video_stream in video_streams:
-            video_size, video_stream.url = await self.test_url_status_code(video_stream.url, self.url)
+            video_size, video_stream.url = await _pick_stream_url(video_stream)
             if audio_size and video_size and (audio_size + video_size < size_limit):
                 logger.info(f"选择Dash视频清晰度:{video_stream.video_quality.name} 大小:{video_size}")
                 self.mediaurls = [video_stream.url, audio_url]

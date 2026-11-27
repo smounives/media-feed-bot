@@ -5,8 +5,12 @@ biliparser — 兼容入口
 内部改用 BilibiliProvider。
 """
 
-from .model import MediaConstraints
-from .provider.bilibili import BilibiliProvider
+from .provider.ytdlp.updater import activate_persisted_ytdlp
+
+activate_persisted_ytdlp()
+
+from .model import MediaConstraints  # noqa: E402
+from .provider.bilibili import BilibiliProvider  # noqa: E402
 
 _provider = BilibiliProvider()
 _default_constraints = MediaConstraints(

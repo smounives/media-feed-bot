@@ -82,6 +82,7 @@ def _feed_to_parsed_content(f: Feed) -> ParsedContent:
         media=media,
         comments=comments,
         cache_keys=f.cache_key,
+        provider="bilibili",
     )
 
 
@@ -125,6 +126,8 @@ async def _route(client: httpx.AsyncClient, url: str, constraints=None, extra: d
 
 
 class BilibiliProvider(Provider):
+    name = "bilibili"
+
     def can_handle(self, url: str) -> bool:
         return is_bilibili_link(url)
 

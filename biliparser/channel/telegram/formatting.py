@@ -11,16 +11,24 @@ def _clean_cn_tag_style(content: str) -> str:
     return re.sub(r"\\#((?:(?!\\#).)+)\\#", r"\\#\1 ", content)
 
 
-def _make_user_markdown(name: str, uid: str) -> str:
+def _escape_markdown_url(url: str) -> str:
+    return url.replace("\\", "\\\\").replace(")", "\\)")
+
+
+def _make_user_markdown(name: str, uid: str, url: str = "") -> str:
+    if name and url:
+        return f"[@{escape_markdown(name)}]({_escape_markdown_url(url)})"
     if name and uid:
         return f"[@{escape_markdown(name)}](https://space.bilibili.com/{uid})"
+    if name:
+        return f"@{escape_markdown(name)}"
     return ""
 
 
 def _format_comment_markdown(comments: list[Comment]) -> str:
     result = ""
     for c in comments:
-        user_md = _make_user_markdown(c.author.name, c.author.uid)
+        user_md = _make_user_markdown(c.author.name, c.author.uid, c.author.url)
         if c.is_target:
             result += f"💬\\> {user_md}:\n{escape_markdown(c.text)}\n"
         elif c.is_top:
@@ -45,7 +53,7 @@ def format_caption_for_telegram(content: ParsedContent, constraints: MediaConstr
     components = [f"{content.extra_markdown or escape_markdown(content.url)}\n"]
 
     if content.author.name:
-        user_md = _make_user_markdown(content.author.name, content.author.uid)
+        user_md = _make_user_markdown(content.author.name, content.author.uid, content.author.url)
         if not _try_append_within_limit(components, f"{user_md}:", max_len):
             return "".join(components)
 

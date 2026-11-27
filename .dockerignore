@@ -1,0 +1,12 @@
+.env
+.env.*
+.venv/
+.git/
+.pytest_cache/
+.ruff_cache/
+__pycache__/
+*.pyc
+.tmp/
+cache.db
+cache.json
+bili_feed.log

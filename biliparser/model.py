@@ -6,6 +6,7 @@ from pathlib import Path
 class Author:
     name: str = ""
     uid: str = ""
+    url: str = ""
 
 
 @dataclass
@@ -14,6 +15,16 @@ class Comment:
     text: str
     is_top: bool = False
     is_target: bool = False
+
+
+@dataclass
+class PlaylistEntry:
+    """Selectable item inside an album or playlist."""
+
+    title: str
+    url: str
+    artist: str = ""
+    duration: int = 0
 
 
 @dataclass
@@ -30,6 +41,7 @@ class MediaInfo:
     merge_streams: bool = False  # True 表示 urls 中的多个轨道需要下载后合并（如 DASH 视频轨+音频轨）
     # 直接可播的 MP4 直链；DASH 模式下 urls 是分离流，inline 等无法合并的 Channel 用这个
     fallback_url: str = ""
+    meta: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -54,8 +66,10 @@ class ParsedContent:
     extra_markdown: str = ""
     media: "MediaInfo | None" = None
     comments: list[Comment] = field(default_factory=list)
+    playlist_entries: list[PlaylistEntry] = field(default_factory=list)
     source_url: str = ""
     cache_keys: dict = field(default_factory=dict)
+    provider: str = ""
 
 
 @dataclass

@@ -5,6 +5,8 @@ from ..model import MediaConstraints, ParsedContent, PreparedMedia
 
 
 class Provider(ABC):
+    name: str = ""
+
     @abstractmethod
     def can_handle(self, url: str) -> bool:
         """URL 是否属于本 Provider"""
@@ -27,6 +29,14 @@ class ProviderRegistry:
     def register(self, provider: Provider) -> None:
         self._providers.append(provider)
 
+    def get_provider(self, name: str) -> Provider | None:
+        if not name:
+            return None
+        for provider in self._providers:
+            if getattr(provider, "name", "") == name:
+                return provider
+        return None
+
     def find_provider(self, url: str) -> Provider | None:
         for provider in self._providers:
             if provider.can_handle(url):
@@ -35,7 +45,7 @@ class ProviderRegistry:
 
     async def parse(
         self, urls: list[str], constraints: MediaConstraints, extra: dict | None = None
-    ) -> list[ParsedContent]:
+    ) -> list[ParsedContent | Exception]:
         provider_urls: dict[int, tuple[Provider, list[str]]] = {}
         for url in urls:
             provider = self.find_provider(url)

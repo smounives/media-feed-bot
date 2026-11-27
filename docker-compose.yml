@@ -1,9 +1,7 @@
-version: '3.8'
-
 services:
   redis:
     image: redis:latest
-    env_file: 
+    env_file:
       - stack.env
     volumes:
       - redis-data:/data
@@ -13,7 +11,7 @@ services:
 
   postgres:
     image: postgres:18
-    env_file: 
+    env_file:
       - stack.env
     volumes:
       - postgresql-data:/var/lib/postgresql
@@ -23,7 +21,7 @@ services:
 
   telegram-bot-api:
     image: aiogram/telegram-bot-api:latest
-    env_file: 
+    env_file:
       - stack.env
     volumes:
       - telegram-bot-api-data:/var/lib/telegram-bot-api
@@ -31,16 +29,18 @@ services:
     networks:
       - internal_network
 
-  telegram-bili-feed-helper:
-    image: ghcr.io/simonsmh/telegram-bili-feed-helper:master
+  media-feed-bot:
+    image: ghcr.io/smounives/media-feed-bot:master
+    build: .
     depends_on:
       - redis
       - postgres
       - telegram-bot-api
-    env_file: 
+    env_file:
       - stack.env
     volumes:
       - telegram-bot-api-data:/var/lib/telegram-bot-api
+      - ./data:/app/data
     restart: always
     networks:
       - internal_network

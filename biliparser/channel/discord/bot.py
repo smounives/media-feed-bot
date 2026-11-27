@@ -19,6 +19,14 @@ import discord
 
 from ...model import MediaConstraints, ParsedContent
 from ...provider import ProviderRegistry
+from ...provider.bilibili.urls import is_bilibili_link
+from ...provider.ytdlp import (
+    YtDlpException,
+    extract_generic_urls,
+    has_dedicated_extractor,
+    is_supported_url,
+    looks_like_media_url,
+)
 from ...uploader.queue import UploadQueueManager, UploadTask
 from ...utils import logger
 
@@ -41,29 +49,26 @@ def format_caption_for_discord(content: ParsedContent, constraints: MediaConstra
     max_len = constraints.caption_max_length
     parts: list[str] = []
 
-    # 第一行：标题链接或原始 URL
-    first_line = content.extra_markdown or f"<{content.url}>"
-    # extra_markdown 是 Telegram MarkdownV2 格式，需要还原为纯文本链接
-    # 如果有 title，用 Discord 的 [title](url) 格式
     if content.title and content.url:
         first_line = f"[{content.title}](<{content.url}>)"
     elif content.url:
         first_line = f"<{content.url}>"
+    else:
+        first_line = content.extra_markdown or ""
     parts.append(first_line)
 
-    # 作者
-    if content.author.name and content.author.uid:
+    if content.author.name and content.author.url:
+        parts.append(f"[@{content.author.name}](<{content.author.url}>)")
+    elif content.author.name and content.author.uid:
         parts.append(f"[@{content.author.name}](https://space.bilibili.com/{content.author.uid})")
     elif content.author.name:
         parts.append(f"@{content.author.name}")
 
-    # 正文（用 > 引用块 + || 剧透折叠）
     body = content.content or ""
     if body:
         quoted = "\n".join(f"> {line}" for line in body.splitlines())
         parts.append(f"||{quoted}||")
 
-    # 评论
     for c in content.comments:
         prefix = "💬" if c.is_target else "🔝"
         comment_lines = "\n".join(f"> {line}" for line in c.text.splitlines())
@@ -112,6 +117,15 @@ class DiscordUploadQueueManager(UploadQueueManager):
     async def _do_cache(self, content: ParsedContent, result: Any) -> None:
         pass  # Discord CDN URL 会过期，不缓存
 
+    async def _handle_upload_error(self, err: Exception, task: UploadTask, attempt: int, max_retries: int) -> bool:
+        assert isinstance(task, DiscordUploadTask)
+        if isinstance(err, YtDlpException):
+            logger.warning(f"Discord 任务 {task.task_id[:8]} yt-dlp 失败: {err}")
+            if task.discord_context:
+                await task.discord_context.message.reply(str(err), mention_author=False)
+            return False
+        return await super()._handle_upload_error(err, task, attempt, max_retries)
+
     async def _send_content(self, task: DiscordUploadTask) -> Any:
         assert task.discord_context is not None
         message = task.discord_context.message
@@ -121,12 +135,10 @@ class DiscordUploadQueueManager(UploadQueueManager):
 
         caption = format_caption_for_discord(f, self.constraints)
 
-        # 无媒体，纯文本回复
         if not media or not f.media:
             await message.reply(caption, mention_author=False)
             return None
 
-        # 动态获取服务器文件大小限制
         max_size = message.guild.filesize_limit if message.guild else 10 * 1024 * 1024
 
         if f.media.type == "video":
@@ -136,7 +148,7 @@ class DiscordUploadQueueManager(UploadQueueManager):
         else:
             await self._send_images(message, f, media, caption, max_size)
 
-        return None  # Discord 不需要缓存返回值
+        return None
 
     async def _send_video(
         self,
@@ -158,7 +170,6 @@ class DiscordUploadQueueManager(UploadQueueManager):
                 mention_author=False,
             )
         else:
-            # 超出大小限制或为 URL，发 embed + fallback 链接
             video_url = f.media.fallback_url or (media_item if isinstance(media_item, str) else f.media.urls[0])
             embed = discord.Embed(description=caption, url=f.url)
             if f.media.thumbnail:
@@ -188,7 +199,7 @@ class DiscordUploadQueueManager(UploadQueueManager):
                 mention_author=False,
             )
         else:
-            audio_url = media_item if isinstance(media_item, str) else f.media.urls[0]
+            audio_url = f.media.fallback_url or (media_item if isinstance(media_item, str) else f.media.urls[0])
             embed = discord.Embed(description=caption, url=f.url)
             if f.media.thumbnail:
                 embed.set_thumbnail(url=f.media.thumbnail)
@@ -215,19 +226,16 @@ class DiscordUploadQueueManager(UploadQueueManager):
                 else:
                     fallback_urls.append(url)
             else:
-                # str 类型（URL），直接放 embed
                 fallback_urls.append(media_item)
 
-        # Discord 单条消息最多 10 个附件
         if discord_files:
             for i in range(0, len(discord_files), 10):
                 batch = discord_files[i : i + 10]
                 content = caption if i == 0 else None
                 await message.reply(content=content, files=batch, mention_author=False)
 
-        # 超出大小的图片用 embed 发送
         if fallback_urls:
-            for i in range(0, len(fallback_urls), 4):  # embed 最多 4 张图
+            for i in range(0, len(fallback_urls), 4):
                 batch = fallback_urls[i : i + 4]
                 embed = discord.Embed(description=caption if i == 0 else None, url=f.url)
                 embed.set_image(url=batch[0])
@@ -240,18 +248,17 @@ class DiscordUploadQueueManager(UploadQueueManager):
 
 
 class BilibiliDiscordBot(discord.Client):
-    """Discord bot 主体，监听消息中的 Bilibili URL 并触发解析"""
+    """Discord bot 主体，监听消息中的媒体 URL 并触发解析"""
 
     def __init__(self, channel, registry: ProviderRegistry, **kwargs):
         intents = discord.Intents.default()
-        intents.message_content = True  # 需要在 Discord 开发者后台开启 privileged intent
+        intents.message_content = True
         super().__init__(intents=intents, **kwargs)
         self._channel = channel
         self._registry = registry
         self._upload_manager: DiscordUploadQueueManager | None = None
 
     async def setup_hook(self) -> None:
-        """登录后、连接 gateway 前执行，适合初始化异步资源"""
         max_workers = int(os.environ.get("UPLOAD_WORKERS", 4))
         max_user_tasks = int(os.environ.get("MAX_USER_TASKS", 5))
         max_queue_size = int(os.environ.get("MAX_QUEUE_SIZE", 200))
@@ -280,13 +287,24 @@ class BilibiliDiscordBot(discord.Client):
         if message.author == self.user:
             return
 
-        # 支持斜杠风格的文本命令 /parse <url>
         text = message.content or ""
         is_parse_cmd = text.startswith("/parse")
         if is_parse_cmd:
             text = text[len("/parse") :].strip()
 
-        urls = BILIBILI_URL_REGEX.findall(text)
+        candidates = [*BILIBILI_URL_REGEX.findall(text), *extract_generic_urls(text)]
+        urls: list[str] = []
+        seen: set[str] = set()
+        is_dm = isinstance(message.channel, discord.DMChannel)
+        for u in candidates:
+            if u in seen:
+                continue
+            if is_bilibili_link(u) or (
+                is_supported_url(u) and (is_parse_cmd or is_dm or has_dedicated_extractor(u) or looks_like_media_url(u))
+            ):
+                seen.add(u)
+                urls.append(u)
+
         if not urls:
             if is_parse_cmd:
                 await message.reply("链接不正确", mention_author=False)

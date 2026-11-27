@@ -1,4 +1,5 @@
 import html
+import logging
 import math
 import os
 import re
@@ -10,6 +11,9 @@ from loguru import logger
 from PIL import Image
 
 LOCAL_FILE_PATH = Path(os.environ.get("LOCAL_TEMP_FILE_PATH", str(Path.cwd())))
+
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 logger.remove()
 logger.add(sys.stdout, backtrace=True, diagnose=True)
