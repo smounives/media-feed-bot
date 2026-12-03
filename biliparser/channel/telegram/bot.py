@@ -1247,7 +1247,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.effective_message
     if message is None:
         return
-    await message.reply_text(await get_description(context), reply_markup=SOURCE_CODE_MARKUP)
+    await message.reply_text(await get_description(context))
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:

@@ -145,6 +145,11 @@ def reload_ytdlp_in_process() -> str:
         netease_mod._PATCHED_NETEASE = False
         netease_mod.patch_ytdlp_netease_geo()
 
+    twitter_mod = sys.modules.get("biliparser.provider.ytdlp.twitter")
+    if twitter_mod is not None:
+        twitter_mod._PATCHED_TWITTER = False
+        twitter_mod.patch_ytdlp_twitter_fallback()
+
     urls_mod = sys.modules.get("biliparser.provider.ytdlp.urls")
     if urls_mod is not None:
         urls_mod._dedicated_extractor_classes.cache_clear()

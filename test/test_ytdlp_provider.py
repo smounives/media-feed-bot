@@ -1128,3 +1128,225 @@ class TestTelegramPlaylistAlbumMenu:
         final_summary = progress_msg.edit_text.call_args.args[0]
         assert "9/10 首已加入上传队列" in final_summary
         assert "以下 1 首无法解析" in final_summary
+
+
+class TestTwitterFxEmbedFallback:
+    def test_mirror_urls_normalize_to_x_and_match_dedicated_extractor(self):
+        mirrors = [
+            "https://fixupx.com/example_user/status/1900000000000000001",
+            "https://fxtwitter.com/example_user/status/1900000000000000001?s=20",
+            "https://www.vxtwitter.com/example_user/status/1900000000000000001/video/1",
+            "https://twittpr.com/i/status/1900000000000000001",
+        ]
+        for url in mirrors:
+            normalized = normalize_url(url)
+            assert normalized.startswith("https://x.com/")
+            assert has_dedicated_extractor(url)
+
+    def test_build_video_info_from_fxtwitter_formats_and_selection(self):
+        import yt_dlp
+        from yt_dlp.extractor.twitter import TwitterIE
+
+        from biliparser.provider.ytdlp.twitter import build_info_from_fxtwitter
+
+        tweet = {
+            "url": "https://x.com/example_user/status/1900000000000000001",
+            "text": "Sample video tweet",
+            "created_timestamp": 1796125944,
+            "views": 12000,
+            "likes": 900,
+            "retweets": 100,
+            "replies": 25,
+            "author": {"name": "Example User", "screen_name": "example_user", "url": "https://x.com/example_user"},
+            "media": {
+                "videos": [
+                    {
+                        "type": "video",
+                        "duration": 20.316,
+                        "width": 3840,
+                        "height": 2160,
+                        "thumbnail_url": "https://pbs.twimg.com/ext_tw_video_thumb/1900000000000000001/pu/img/thumb.jpg",
+                        "url": "https://video.twimg.com/ext_tw_video/1900000000000000001/pu/vid/avc1/1920x1080/hd.mp4",
+                        "formats": [
+                            {
+                                "url": "https://video.twimg.com/ext_tw_video/1900000000000000001/pu/pl/master.m3u8",
+                                "container": "m3u8",
+                                "codec": "h264",
+                            },
+                            {
+                                "url": "https://video.twimg.com/ext_tw_video/1900000000000000001/pu/vid/avc1/1920x1080/hd.mp4",
+                                "container": "mp4",
+                                "bitrate": 10368000,
+                                "codec": "h264",
+                            },
+                            {
+                                "url": "https://video.twimg.com/ext_tw_video/1900000000000000001/pu/vid/avc1/3840x2160/4k.mp4",
+                                "container": "mp4",
+                                "bitrate": 25128000,
+                                "codec": "h264",
+                            },
+                        ],
+                    }
+                ]
+            },
+        }
+
+        ie = TwitterIE(yt_dlp.YoutubeDL({"quiet": True}))
+        info = build_info_from_fxtwitter(ie, tweet, "1900000000000000001", screen_name="example_user")
+        assert info is not None
+        assert info["id"] == "1900000000000000001"
+        assert info["uploader"] == "Example User (@example_user)"
+        assert info["width"] == 3840
+        assert info["height"] == 2160
+        assert info["duration"] == pytest.approx(20.316)
+
+        mp4_formats = [f for f in info["formats"] if f["protocol"] == "https"]
+        assert [(f["width"], f["height"], f["tbr"]) for f in mp4_formats] == [
+            (1920, 1080, 10368.0),
+            (3840, 2160, 25128.0),
+        ]
+
+        # Local mode (2GB cap) picks 4K format; bot API (50MB cap) prefers 1080p under cap (~26MB vs ~64MB)
+        mtype_local, _, _, _, w_local, h_local, _ = _select_formats(
+            info, _mc(local_mode=True).max_upload_size, None, None, "avc", "m4a"
+        )
+        assert (mtype_local, w_local, h_local) == ("video", 3840, 2160)
+
+        mtype_bot, _, _, _, w_bot, h_bot, _ = _select_formats(
+            info, _mc(local_mode=False).max_upload_size, None, None, "avc", "m4a"
+        )
+        assert (mtype_bot, w_bot, h_bot) == ("video", 1920, 1080)
+
+    def test_patch_ytdlp_twitter_fallback_on_extractor_error(self, monkeypatch):
+        import yt_dlp
+        from yt_dlp.extractor.twitter import TwitterIE
+        from yt_dlp.utils import ExtractorError
+
+        import biliparser.provider.ytdlp.twitter as twitter_mod
+
+        def failing_real_extract(self, url):
+            raise ExtractorError("No video could be found in this tweet", expected=True)
+
+        fake_tweet = {
+            "url": "https://x.com/example_user/status/1900000000000000001",
+            "text": "Sample clip",
+            "author": {"name": "Example User", "screen_name": "example_user"},
+            "media": {
+                "videos": [
+                    {
+                        "type": "video",
+                        "duration": 20.0,
+                        "width": 1920,
+                        "height": 1080,
+                        "thumbnail_url": "https://pbs.twimg.com/thumb.jpg",
+                        "formats": [
+                            {
+                                "url": "https://video.twimg.com/ext_tw_video/1900000000000000001/pu/vid/avc1/1920x1080/hd.mp4",
+                                "container": "mp4",
+                                "bitrate": 5000000,
+                                "codec": "h264",
+                            }
+                        ],
+                    }
+                ]
+            },
+        }
+
+        monkeypatch.setattr(twitter_mod, "_PATCHED_TWITTER", False)
+        monkeypatch.setattr(TwitterIE, "_real_extract", failing_real_extract)
+        fetched_args = []
+
+        def fake_fetch(screen_name, twid, proxy=None):
+            fetched_args.append((screen_name, twid, proxy))
+            return fake_tweet
+
+        monkeypatch.setattr(twitter_mod, "fetch_fxtwitter_tweet_sync", fake_fetch)
+        twitter_mod.patch_ytdlp_twitter_fallback()
+        assert twitter_mod._PATCHED_TWITTER is True
+
+        ie = TwitterIE(yt_dlp.YoutubeDL({"quiet": True}))
+        info = ie._real_extract("https://x.com/example_user/status/1900000000000000001")
+        assert fetched_args == [("example_user", "1900000000000000001", None)]
+        assert info["id"] == "1900000000000000001"
+        assert info["formats"][0]["height"] == 1080
+
+        # Multi-video tweet returns playlist_result and /video/2 selects clip 2
+        multi_tweet = {
+            **fake_tweet,
+            "media": {
+                "videos": [
+                    *fake_tweet["media"]["videos"],
+                    {
+                        "type": "video",
+                        "duration": 10.0,
+                        "width": 1280,
+                        "height": 720,
+                        "formats": [
+                            {
+                                "url": "https://video.twimg.com/ext_tw_video/1900000000000000001/pu/vid/avc1/1280x720/clip2.mp4",
+                                "container": "mp4",
+                                "bitrate": 2000000,
+                            }
+                        ],
+                    },
+                ]
+            },
+        }
+        monkeypatch.setattr(twitter_mod, "fetch_fxtwitter_tweet_sync", lambda *a, **kw: multi_tweet)
+        pl_info = ie._real_extract("https://x.com/example_user/status/1900000000000000001")
+        assert pl_info["_type"] == "playlist"
+        assert len(pl_info["entries"]) == 2
+        assert pl_info["entries"][1]["url"] == "https://x.com/example_user/status/1900000000000000001/video/2"
+
+        clip2_info = ie._real_extract("https://x.com/example_user/status/1900000000000000001/video/2")
+        assert clip2_info["id"] == "1900000000000000001_2"
+        assert clip2_info["height"] == 720
+
+        # Text-only tweet still raises original ExtractorError
+        monkeypatch.setattr(
+            twitter_mod, "fetch_fxtwitter_tweet_sync", lambda *a, **kw: {"url": "x", "text": "only text"}
+        )
+        with pytest.raises(ExtractorError, match="No video could be found"):
+            ie._real_extract("https://x.com/example_user/status/1900000000000000001")
+
+
+class TestYtDlpChromeFingerprint:
+    def test_base_ydl_opts_sets_chrome_158_ua_and_impersonate(self, monkeypatch):
+        import yt_dlp
+        from yt_dlp.networking.impersonate import ImpersonateTarget
+
+        from biliparser.provider.ytdlp import DEFAULT_CHROME_USER_AGENT
+        from biliparser.provider.ytdlp.provider import _base_ydl_opts
+
+        expected_ua = (
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
+        )
+        assert expected_ua == DEFAULT_CHROME_USER_AGENT
+
+        monkeypatch.delenv("YTDLP_USER_AGENT", raising=False)
+        opts = _base_ydl_opts()
+        assert opts["http_headers"]["User-Agent"] == expected_ua
+        assert isinstance(opts["impersonate"], ImpersonateTarget)
+        assert opts["impersonate"].client == "chrome"
+
+        ydl = yt_dlp.YoutubeDL(opts)
+        assert ydl.params["http_headers"]["User-Agent"] == expected_ua
+        assert ydl.params["impersonate"].client == "chrome"
+
+        monkeypatch.setenv("YTDLP_USER_AGENT", "CustomChrome/159.0")
+        assert _base_ydl_opts()["http_headers"]["User-Agent"] == "CustomChrome/159.0"
+
+
+@pytest.mark.asyncio
+async def test_telegram_start_has_no_source_code_button(monkeypatch):
+    import biliparser.channel.telegram.bot as bot_mod
+
+    monkeypatch.setattr(bot_mod, "get_description", AsyncMock(return_value="帮助说明"))
+    msg = MagicMock()
+    msg.reply_text = AsyncMock()
+    update = MagicMock(effective_message=msg)
+    ctx = MagicMock()
+
+    await bot_mod.start(update, ctx)
+    msg.reply_text.assert_awaited_once_with("帮助说明")

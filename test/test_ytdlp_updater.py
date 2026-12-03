@@ -189,6 +189,7 @@ async def test_check_update_and_reset_persistent_roundtrip(monkeypatch, isolated
     import biliparser.provider.ytdlp.netease as netease_mod
     import biliparser.provider.ytdlp.oauth as oauth_mod
     import biliparser.provider.ytdlp.provider as prov_mod
+    import biliparser.provider.ytdlp.twitter as twitter_mod
     import biliparser.provider.ytdlp.updater as updater_mod
     import biliparser.provider.ytdlp.urls as urls_mod
 
@@ -288,6 +289,10 @@ async def test_check_update_and_reset_persistent_roundtrip(monkeypatch, isolated
     assert urls_mod._dedicated_extractor_classes.cache_info().currsize == 1
     patch_calls.clear()
     netease_patch_calls.clear()
+    twitter_mod._PATCHED_TWITTER = True
+    twitter_patch_calls = []
+    monkeypatch.setattr(twitter_mod, "patch_ytdlp_twitter_fallback", lambda: twitter_patch_calls.append(True))
+    twitter_patch_calls.clear()
 
     # Perform persistent update
     upd_res = await update_ytdlp_persistent()
@@ -304,6 +309,8 @@ async def test_check_update_and_reset_persistent_roundtrip(monkeypatch, isolated
     assert patch_calls == [True]
     assert netease_patch_calls == [True]
     assert netease_mod._PATCHED_NETEASE is False
+    assert twitter_patch_calls == [True]
+    assert twitter_mod._PATCHED_TWITTER is False
     assert urls_mod._dedicated_extractor_classes.cache_info().currsize == 0
 
     active = get_active_ytdlp_info()

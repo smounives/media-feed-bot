@@ -39,7 +39,8 @@ from ...utils import compress, escape_markdown, logger
 from .. import Provider
 from .netease import patch_ytdlp_netease_geo
 from .oauth import has_youtube_oauth, patch_ytdlp_tv_oauth
-from .urls import YtDlpUrlError, is_supported_url, normalize_url, verify_public_host
+from .twitter import patch_ytdlp_twitter_fallback
+from .urls import YtDlpUrlError, get_ytdlp_user_agent, is_supported_url, normalize_url, verify_public_host
 
 _DEFAULT_CACHE_TTL = 1800  # 30 minutes
 _EXTRACT_TIMEOUT = 60
@@ -558,9 +559,18 @@ def _sanitize_info_for_cache(info: dict) -> dict:
     }
 
 
+def _resolve_chrome_impersonate_target() -> Any:
+    try:
+        from yt_dlp.networking.impersonate import ImpersonateTarget
+    except ImportError:
+        return None
+    return ImpersonateTarget.from_str("chrome")
+
+
 def _base_ydl_opts() -> dict[str, Any]:
     patch_ytdlp_tv_oauth()
     patch_ytdlp_netease_geo()
+    patch_ytdlp_twitter_fallback()
     opts: dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
@@ -570,7 +580,11 @@ def _base_ydl_opts() -> dict[str, Any]:
         "socket_timeout": 20,
         "retries": 2,
         "fragment_retries": 3,
+        "http_headers": {"User-Agent": get_ytdlp_user_agent()},
     }
+    impersonate_target = _resolve_chrome_impersonate_target()
+    if impersonate_target is not None:
+        opts["impersonate"] = impersonate_target
     proxy = os.environ.get("YTDLP_PROXY") or os.environ.get("HTTP_PROXY")
     if proxy:
         opts["proxy"] = proxy
@@ -940,7 +954,13 @@ class YtDlpProvider(Provider):
         out_path = _LOCAL_MEDIA_DIR / f"{uuid4().hex}_{filename or 'thumb.jpg'}"
         proxy = os.environ.get("FILE_PROXY") or os.environ.get("HTTP_PROXY")
         try:
-            async with httpx.AsyncClient(http2=True, follow_redirects=True, proxy=proxy, timeout=20.0) as client:
+            async with httpx.AsyncClient(
+                http2=True,
+                follow_redirects=True,
+                proxy=proxy,
+                timeout=20.0,
+                headers={"User-Agent": get_ytdlp_user_agent()},
+            ) as client:
                 resp = await client.get(thumb_url)
                 resp.raise_for_status()
                 raw_bytes = resp.content
@@ -995,7 +1015,13 @@ class YtDlpProvider(Provider):
             _LOCAL_MEDIA_DIR.mkdir(parents=True, exist_ok=True)
             img_path = _LOCAL_MEDIA_DIR / f"{uuid4().hex}_{logical_filename or 'image.jpg'}"
             proxy = os.environ.get("FILE_PROXY") or os.environ.get("HTTP_PROXY")
-            async with httpx.AsyncClient(http2=True, follow_redirects=True, proxy=proxy, timeout=30.0) as client:
+            async with httpx.AsyncClient(
+                http2=True,
+                follow_redirects=True,
+                proxy=proxy,
+                timeout=30.0,
+                headers={"User-Agent": get_ytdlp_user_agent()},
+            ) as client:
                 resp = await client.get(img_url)
                 resp.raise_for_status()
                 data = compress(BytesIO(resp.content)).getvalue() if compression else resp.content

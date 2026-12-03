@@ -1,10 +1,11 @@
 """URL extraction, SSRF validation, and yt-dlp extractor matching helpers."""
 
 import ipaddress
+import os
 import re
 import socket
 from functools import lru_cache
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from ..bilibili.urls import is_bilibili_link
 
@@ -38,6 +39,18 @@ _BLOCKED_HOSTNAMES = {"localhost", "localhost.localdomain", "ip6-localhost", "ip
 _BLOCKED_SUFFIXES = (".local", ".internal", ".localhost", ".arpa", ".home.arpa")
 _ALLOWED_PORTS = (None, 80, 443)
 _BLOCKED_LOGIN_HOSTS = ("vimeo.com", "reddit.com", "redd.it", "facebook.com", "fb.watch", "fb.com")
+_TWITTER_MIRROR_HOSTS = frozenset({"fxtwitter.com", "fixupx.com", "vxtwitter.com", "twittpr.com"})
+_TWITTER_STATUS_PATH_RE = re.compile(r"^/(?:i/web/|[^/]+/)?status(?:es)?/\d+(?:/|$)", re.IGNORECASE)
+DEFAULT_CHROME_USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
+)
+
+
+def get_ytdlp_user_agent() -> str:
+    """Return the Chrome User-Agent string used by yt-dlp extractors and media fetches."""
+    configured = os.environ.get("YTDLP_USER_AGENT", "").strip()
+    return configured or DEFAULT_CHROME_USER_AGENT
 
 
 class YtDlpUrlError(ValueError):
@@ -108,6 +121,12 @@ def is_blocked_login_host(hostname: str) -> bool:
     return any(host == blocked or host.endswith(f".{blocked}") for blocked in _BLOCKED_LOGIN_HOSTS)
 
 
+def _is_twitter_mirror_host(hostname: str) -> bool:
+    return hostname in _TWITTER_MIRROR_HOSTS or any(
+        hostname == f"{prefix}{host}" for host in _TWITTER_MIRROR_HOSTS for prefix in ("www.", "m.", "mobile.")
+    )
+
+
 def normalize_url(url: str) -> str:
     """Normalize and validate an external URL for yt-dlp."""
     raw = (url or "").strip()
@@ -116,9 +135,13 @@ def normalize_url(url: str) -> str:
     candidate = raw if "://" in raw else f"https://{raw}"
     if not allowed_public_url(candidate):
         raise YtDlpUrlError(f"不支持或不安全的链接: {raw}")
-    hostname = (urlsplit(candidate).hostname or "").rstrip(".").lower()
+    parsed = urlsplit(candidate)
+    hostname = (parsed.hostname or "").rstrip(".").lower()
     if is_blocked_login_host(hostname):
         raise YtDlpUrlError(f"暂不支持需要登录的站点: {hostname}")
+    if _is_twitter_mirror_host(hostname) and _TWITTER_STATUS_PATH_RE.match(parsed.path):
+        netloc = "x.com" if parsed.port is None else f"x.com:{parsed.port}"
+        return urlunsplit((parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment))
     return candidate
 
 

@@ -36,8 +36,16 @@ from .provider import (  # noqa: E402
     format_error_with_cookies_hint,
     requires_cookies_hint,
 )
+from .twitter import (  # noqa: E402
+    DEFAULT_FXTWITTER_API_BASE,
+    fetch_fxtwitter_tweet_sync,
+    get_fxtwitter_api_base,
+    patch_ytdlp_twitter_fallback,
+)
 from .urls import (  # noqa: E402
+    DEFAULT_CHROME_USER_AGENT,
     extract_generic_urls,
+    get_ytdlp_user_agent,
     has_dedicated_extractor,
     is_supported_url,
     looks_like_media_url,
@@ -45,6 +53,8 @@ from .urls import (  # noqa: E402
 )
 
 __all__ = [
+    "DEFAULT_CHROME_USER_AGENT",
+    "DEFAULT_FXTWITTER_API_BASE",
     "DEFAULT_NETEASE_REAL_IP",
     "YouTubeOAuthError",
     "YtDlpException",
@@ -54,10 +64,13 @@ __all__ = [
     "classify_netease_unavailable_reason",
     "clear_youtube_oauth",
     "extract_generic_urls",
+    "fetch_fxtwitter_tweet_sync",
     "format_error_with_cookies_hint",
     "get_active_ytdlp_info",
     "get_bundled_ytdlp_version",
+    "get_fxtwitter_api_base",
     "get_netease_real_ip",
+    "get_ytdlp_user_agent",
     "get_persisted_ytdlp_version",
     "get_youtube_oauth_path",
     "get_ytdlp_persist_dir",
@@ -70,6 +83,7 @@ __all__ = [
     "parse_version_key",
     "patch_ytdlp_netease_geo",
     "patch_ytdlp_tv_oauth",
+    "patch_ytdlp_twitter_fallback",
     "poll_device_token",
     "reload_ytdlp_in_process",
     "request_device_code",
