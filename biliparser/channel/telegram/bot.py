@@ -31,6 +31,7 @@ from telegram.ext import (
     AIORateLimiter,
     Application,
     CallbackQueryHandler,
+    ChosenInlineResultHandler,
     CommandHandler,
     ContextTypes,
     Defaults,
@@ -63,11 +64,23 @@ from ...provider.ytdlp import (
 )
 from ...provider.ytdlp.oauth import OAuthSlowDownError, YouTubeOAuthError
 from ...storage import db_close, db_context, db_init
-from ...storage.cache import RedisCache
-from ...utils import escape_markdown, logger
+from ...storage.cache import RedisCache, clear_all_cache
+from ...storage.models import TelegramFileCache
+from ...uploader.download import LOCAL_MEDIA_FILE_PATH, dash_merged_filename
+from ...utils import escape_markdown, get_filename, logger
 from .formatting import format_caption_for_telegram
-from .inline import answer_inline_query, build_article_fallback, build_media_inline_results
-from .uploader import TelegramUploadQueueManager, TelegramUploadTask
+from .inline import (
+    INLINE_CANCEL_CALLBACK_PREFIX,
+    PendingInlineStore,
+    answer_inline_query,
+    build_article_fallback,
+    build_inline_placeholder_result,
+    build_inline_progress_markup,
+    build_media_inline_results,
+    has_cached_media,
+    should_use_progressive_inline,
+)
+from .uploader import DOCUMENT_CACHE_PREFIX, TelegramUploadQueueManager, TelegramUploadTask
 
 BILIBILI_URL_REGEX = (
     r"(?i)(?:https?://)?[\w\.]*?(?:bilibili(?:bb)?\.com|(?:b23(?:bb)?|acg)\.tv|bili2?2?3?3?\.cn)"
@@ -1116,38 +1129,86 @@ async def fetch(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
 
 
+def _get_inline_upload_chat_id() -> int | str | None:
+    raw = os.environ.get("INLINE_UPLOAD_CHAT_ID", "").strip()
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return raw
+
+
+def _get_inline_parse_timeout() -> float:
+    raw = os.environ.get("INLINE_PARSE_TIMEOUT", "").strip()
+    if not raw:
+        return 8.0
+    try:
+        return max(1.0, float(raw))
+    except ValueError:
+        return 8.0
+
+
+def _get_pending_inline_store(context: ContextTypes.DEFAULT_TYPE) -> PendingInlineStore:
+    store = context.bot_data.get("pending_inline_store")
+    if not isinstance(store, PendingInlineStore):
+        store = PendingInlineStore()
+        context.bot_data["pending_inline_store"] = store
+    return store
+
+
+def _get_inline_active_tasks(context: ContextTypes.DEFAULT_TYPE) -> dict[str, tuple[int, str, str, float]]:
+    active = context.bot_data.setdefault("inline_active_tasks", {})
+    now = time.monotonic()
+    stale = [k for k, v in active.items() if (now - v[3]) > 7200]
+    for k in stale:
+        active.pop(k, None)
+    return active
+
+
 async def inlineparse(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle inline queries."""
+    """Handle inline queries with fast-path for cached/small clips and progressive fallback for heavy media."""
     inline_query = update.inline_query
     if inline_query is None:
         return None
     query = inline_query.query
-    helpmsg = [
-        InlineQueryResultArticle(
-            id=uuid4().hex,
-            title="Media Feed Bot 帮助",
-            description="支持 Bilibili 及 yt-dlp 全平台视频/音频链接；在群组或私聊发送链接可自动下载上传。",
-            reply_markup=SOURCE_CODE_MARKUP,
-            input_message_content=InputTextMessageContent(await get_description(context)),
-        )
-    ]
+
+    async def _help_results():
+        return [
+            InlineQueryResultArticle(
+                id=uuid4().hex,
+                title="Media Feed Bot 帮助",
+                description="支持 Bilibili 及 yt-dlp 全平台视频/音频链接；在群组或私聊发送链接可自动下载上传。",
+                reply_markup=SOURCE_CODE_MARKUP,
+                input_message_content=InputTextMessageContent(await get_description(context)),
+            )
+        ]
+
     if not query:
-        return await answer_inline_query(inline_query, helpmsg)
+        return await answer_inline_query(inline_query, await _help_results())
     inline_urls = _extract_urls_from_text(query, filter_group_auto=False)
     url = next(
         (u for u in inline_urls if is_bilibili_link(u) or _is_auto_media_url(u)), inline_urls[0] if inline_urls else ""
     )
     if not url:
-        return await answer_inline_query(inline_query, helpmsg)
+        return await answer_inline_query(inline_query, await _help_results())
     logger.info(f"Inline: {url}")
 
     registry: ProviderRegistry = context.bot_data["provider_registry"]
     telegram_channel = context.bot_data["telegram_channel"]
     mc = telegram_channel.media_constraints
+    pending_store = _get_pending_inline_store(context)
+    user_id = inline_query.from_user.id if inline_query.from_user else 0
 
-    parsed_list = await registry.parse([url], mc)
+    try:
+        parsed_list = await asyncio.wait_for(registry.parse([url], mc), timeout=_get_inline_parse_timeout())
+    except asyncio.TimeoutError:
+        logger.warning(f"Inline 解析超时，返回占位卡片后台继续处理: {url}")
+        pending = pending_store.save(url=url, user_id=user_id, parsed_content=None)
+        return await answer_inline_query(inline_query, [build_inline_placeholder_result(pending)])
+
     if not parsed_list:
-        return await answer_inline_query(inline_query, helpmsg)
+        return await answer_inline_query(inline_query, await _help_results())
 
     f = parsed_list[0]
     if isinstance(f, Exception):
@@ -1176,17 +1237,197 @@ async def inlineparse(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         ]
         return await answer_inline_query(inline_query, results)
 
+    if await should_use_progressive_inline(f):
+        pending = pending_store.save(url=url, user_id=user_id, parsed_content=f, caption=caption)
+        return await answer_inline_query(inline_query, [build_inline_placeholder_result(pending)])
+
     results, fallback = await build_media_inline_results(f, caption)
+    if f.media.type in ("video", "audio") and not await has_cached_media(f):
+        pending = pending_store.save(url=url, user_id=user_id, parsed_content=f, caption=caption)
+        article_fallback = [build_inline_placeholder_result(pending)]
+    else:
+        article_fallback = build_article_fallback(f, caption)
     return await answer_inline_query(
         inline_query,
         results,
         fallback=fallback,
-        article_fallback=build_article_fallback(f, caption),
+        article_fallback=article_fallback,
+    )
+
+
+async def chosen_inline_parse(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle ChosenInlineResult to download, show progress, and replace placeholder with media."""
+    chosen = update.chosen_inline_result
+    if chosen is None or not chosen.inline_message_id:
+        return
+    pending = _get_pending_inline_store(context).pop(chosen.result_id)
+    if pending is None:
+        return
+
+    inline_message_id = chosen.inline_message_id
+    user_id = chosen.from_user.id if chosen.from_user else pending.user_id
+    registry: ProviderRegistry = context.bot_data["provider_registry"]
+    telegram_channel = context.bot_data["telegram_channel"]
+    upload_queue_manager: TelegramUploadQueueManager = context.bot_data["upload_queue_manager"]
+    mc = telegram_channel.media_constraints
+    progress_markup = build_inline_progress_markup(pending.token)
+
+    f = pending.parsed_content
+    if f is None:
+        with contextlib.suppress(Exception):
+            await context.bot.edit_message_text(
+                text=html.escape("🔍 正在解析链接..."),
+                inline_message_id=inline_message_id,
+                parse_mode=ParseMode.HTML,
+                reply_markup=progress_markup,
+            )
+        parsed_list = await registry.parse([pending.url], mc)
+        if not parsed_list:
+            with contextlib.suppress(Exception):
+                await context.bot.edit_message_text(
+                    text="无法解析该链接",
+                    inline_message_id=inline_message_id,
+                    parse_mode=None,
+                    reply_markup=None,
+                )
+            return
+        first = parsed_list[0]
+        if isinstance(first, Exception):
+            err_html = html.escape(format_error_with_cookies_hint(first)[:1000])
+            with contextlib.suppress(Exception):
+                await context.bot.edit_message_text(
+                    text=err_html,
+                    inline_message_id=inline_message_id,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=None,
+                )
+            return
+        f = first
+
+    if not f.media or not f.media.urls:
+        caption = format_caption_for_telegram(f, mc)
+        with contextlib.suppress(Exception):
+            await context.bot.edit_message_text(
+                text=caption,
+                inline_message_id=inline_message_id,
+                parse_mode=ParseMode.MARKDOWN_V2,
+                reply_markup=None,
+            )
+        return
+
+    task = TelegramUploadTask(
+        user_id=user_id,
+        context=None,
+        bot=context.bot,
+        inline_message_id=inline_message_id,
+        inline_reply_markup=progress_markup,
+        inline_upload_chat_id=_get_inline_upload_chat_id(),
+        parsed_content=f,
+        media=[],
+        mediathumb=None,
+        urls=[pending.url],
+        task_type="parse",
+    )
+    _get_inline_active_tasks(context)[pending.token] = (user_id, task.task_id, inline_message_id, time.monotonic())
+    await task.report_progress("⏳ 已加入下载队列，等待处理...", force=True)
+    await upload_queue_manager.submit(task)
+
+
+async def inline_cancel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle cancel button presses on in-progress inline download messages."""
+    query = update.callback_query
+    if query is None or not query.data:
+        return
+    token = query.data.removeprefix(INLINE_CANCEL_CALLBACK_PREFIX)
+    active_tasks = _get_inline_active_tasks(context)
+    entry = active_tasks.get(token)
+    if entry is None:
+        await query.answer("任务已结束或已取消", show_alert=False)
+        return
+    owner_id, task_id, _inline_msg_id, _created_at = entry
+    caller_id = query.from_user.id if query.from_user else 0
+    admin_id = _get_admin_user_id()
+    if caller_id != owner_id and (admin_id is None or caller_id != admin_id):
+        await query.answer("仅发起人可取消", show_alert=True)
+        return
+    upload_queue_manager: TelegramUploadQueueManager = context.bot_data["upload_queue_manager"]
+    cancelled = await upload_queue_manager.cancel_task(owner_id, task_id)
+    active_tasks.pop(token, None)
+    await query.answer("已取消下载" if cancelled else "任务已结束或已取消", show_alert=False)
+
+
+def _collect_media_cache_keys(f: ParsedContent) -> list[str]:
+    """Collect TelegramFileCache keys corresponding to a parsed item's video/audio/cover files."""
+    if not f.media:
+        return []
+    raw_names: set[str] = {name for name in (f.media.filenames or []) if name}
+    if f.media.filenames and f.media.merge_streams:
+        merged = dash_merged_filename(f.media.filenames[0])
+        if merged:
+            raw_names.add(merged)
+    if f.media.fallback_url:
+        fallback_name = get_filename(f.media.fallback_url)
+        if fallback_name:
+            raw_names.add(fallback_name)
+    if f.media.thumbnail_filename:
+        raw_names.add(f.media.thumbnail_filename)
+
+    keys: list[str] = []
+    for name in raw_names:
+        keys.append(name)
+        keys.append(f"{DOCUMENT_CACHE_PREFIX}{name}")
+    return keys
+
+
+async def _clear_all_caches(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Clear parsed link video/audio caches without touching login state, rate limits, or active locks."""
+    message = update.effective_message
+    if message is None:
+        return
+    if not _is_admin(update):
+        if _get_admin_user_id() is None and update.effective_user is not None:
+            await _reply_plain(
+                message,
+                f"你的 Telegram 用户 ID 是：{update.effective_user.id}\n"
+                "请将此 ID 配置到环境变量 ADMIN_USER_ID 后重启 Bot。",
+            )
+        elif message.chat.type == ChatType.PRIVATE:
+            await _reply_plain(message, "仅管理员可执行 /clear all")
+        return
+
+    redis_deleted = await clear_all_cache()
+    file_deleted = int(await TelegramFileCache.all().delete() or 0)
+
+    temp_deleted = 0
+    upload_queue_manager: TelegramUploadQueueManager | None = context.bot_data.get("upload_queue_manager")
+    temp_skipped = bool(upload_queue_manager and any(upload_queue_manager.active_tasks.values()))
+    if not temp_skipped and LOCAL_MEDIA_FILE_PATH.is_dir():
+        for entry in LOCAL_MEDIA_FILE_PATH.iterdir():
+            if entry.is_file() or entry.is_symlink():
+                with contextlib.suppress(OSError):
+                    entry.unlink(missing_ok=True)
+                    temp_deleted += 1
+
+    temp_note = "（存在进行中任务，已跳过临时文件清理）" if temp_skipped else f"{temp_deleted} 个"
+    logger.info(
+        f"管理员 {update.effective_user.id if update.effective_user else 'unknown'} 执行 /clear all: "
+        f"redis={redis_deleted}, file_cache={file_deleted}, temp={temp_deleted}"
+    )
+    await _reply_plain(
+        message,
+        f"✅ 已清空所有解析链接的视频/音频缓存（登录状态未受影响）：\n"
+        f"• 链接解析缓存 (Redis)：{redis_deleted} 条\n"
+        f"• 音视频文件缓存 (DB file_id)：{file_deleted} 条\n"
+        f"• 临时媒体文件：{temp_note}\n"
+        f"• Bilibili / YouTube 登录状态：已保留",
     )
 
 
 async def clear(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Clear Redis cache for given URLs."""
+    """Clear parsed link video/audio cache for given URLs, or all media caches for '/clear all' (admin only)."""
+    if context.args and context.args[0].strip().lower() == "all":
+        await _clear_all_caches(update, context)
+        return
     message, urls = await message_to_urls(update, context, filter_group_auto=False, include_reply=True)
     if message is None:
         return
@@ -1206,6 +1447,9 @@ async def clear(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         for _key, value in f.cache_keys.items():
             if value:
                 await RedisCache().delete(value)
+        media_keys = _collect_media_cache_keys(f)
+        if media_keys:
+            await TelegramFileCache.filter(mediafilename__in=media_keys).delete()
         await message.reply_text(f"清除缓存成功：{escape_markdown(f.url)}\n请重新获取")
 
 
@@ -1284,7 +1528,11 @@ def add_handlers(application: Application) -> None:
             block=False,
         )
     )
+    application.add_handler(
+        CallbackQueryHandler(inline_cancel_callback, pattern=rf"^{INLINE_CANCEL_CALLBACK_PREFIX}", block=False)
+    )
     application.add_handler(InlineQueryHandler(inlineparse, block=False))
+    application.add_handler(ChosenInlineResultHandler(chosen_inline_parse, block=False))
     application.add_error_handler(error_handler)
 
 
@@ -1335,7 +1583,7 @@ def build_application(channel, provider_registry: ProviderRegistry, manage_db: b
                 ["video", "指定清晰度下载，如：/video 720P 链接"],
                 ["file", "获取原始文件（不压缩）"],
                 ["cover", "获取封面原图"],
-                ["clear", "清除链接解析缓存"],
+                ["clear", "清除链接视频/音频缓存（管理员支持 /clear all）"],
                 ["tasks", "查看当前任务"],
                 ["cancel", "取消正在排队的任务"],
                 ["login", "管理员扫码更新 Bilibili 登录凭证"],

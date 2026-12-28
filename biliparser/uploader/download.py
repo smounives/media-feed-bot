@@ -10,6 +10,7 @@ cache_lookup: 可选的缓存查询函数，签名为 async (filename: str) -> s
 
 import asyncio
 import os
+import re
 import subprocess
 import threading
 import time
@@ -17,6 +18,7 @@ from collections.abc import Callable, Coroutine
 from io import BytesIO
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx
@@ -33,6 +35,10 @@ from .video_postprocess import PostprocessCancelled, ensure_apple_hevc
 LOCAL_MEDIA_FILE_PATH = Path(os.environ.get("LOCAL_TEMP_FILE_PATH", str(Path.cwd()))) / ".tmp"
 LOCAL_MODE = bool(os.environ.get("LOCAL_MODE", False))
 
+_RANGE_CHUNK_SIZE = 10 * 1024 * 1024  # 10 MiB; 部分 B 站 CDN（如 Akamai）拒绝无 Range 或开放式 Range
+_CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
+_RANGE_REQUIRED_HOSTS = ("bilivideo.com", "bilivideo.cn", "akamaized.net")
+
 CacheLookup = Callable[[str], Coroutine[None, None, str | None]]
 StreamProgressHook = Callable[[int, int], Coroutine[Any, Any, None]]
 
@@ -45,6 +51,29 @@ def _effective_size_limit() -> int:
         return default_limit
 
 
+def _needs_range_chunks(url: str) -> bool:
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").lower()
+    if any(host == h or host.endswith("." + h) for h in _RANGE_REQUIRED_HOSTS):
+        return True
+    return parsed.path.lower().endswith(".m4s")
+
+
+def _parse_content_range(value: str | None) -> tuple[int, int, int] | None:
+    if not value:
+        return None
+    match = _CONTENT_RANGE_RE.match(value.strip())
+    if not match:
+        return None
+    start = int(match.group(1))
+    end = int(match.group(2))
+    total = int(match.group(3)) if match.group(3) != "*" else 0
+    return start, end, total
+
+
 def dash_merged_filename(filename: str) -> str:
     """DASH 音视频合并后的缓存/落盘文件名。"""
     return Path(filename).stem + "_merged.mp4"
@@ -55,6 +84,149 @@ def cleanup_medias(medias) -> None:
     for item in medias:
         if isinstance(item, Path):
             item.unlink(missing_ok=True)
+
+
+async def _write_stream_chunks(
+    response,
+    file,
+    pbar: tqdm,
+    downloaded: int,
+    total: int,
+    start_time: float,
+    last_emit: list[float],
+    cancel_event: threading.Event | None,
+    stream_progress_hook: StreamProgressHook | None,
+    progress_callback: ProgressCallback | None,
+) -> tuple[int, int]:
+    chunk_bytes = 0
+    async for chunk in response.aiter_bytes():
+        if cancel_event is not None and cancel_event.is_set():
+            raise asyncio.CancelledError
+        file.write(chunk)
+        chunk_len = len(chunk)
+        chunk_bytes += chunk_len
+        downloaded += chunk_len
+        pbar.update(chunk_len)
+        now = time.monotonic()
+        if stream_progress_hook is not None:
+            await stream_progress_hook(downloaded, total)
+        elif progress_callback is not None and now - last_emit[0] >= 2.5:
+            last_emit[0] = now
+            elapsed = max(0.001, now - start_time)
+            speed = downloaded / elapsed
+            eta = (total - downloaded) / speed if total > downloaded and speed > 0 else None
+            await progress_callback(format_download_progress("正在下载媒体...", downloaded, total or None, speed, eta))
+    return downloaded, chunk_bytes
+
+
+async def _download_with_range_chunks(
+    client: httpx.AsyncClient,
+    url: str,
+    referer,
+    filename: str,
+    temp_media: Path,
+    base_header: dict[str, str],
+    cancel_event: threading.Event | None,
+    stream_progress_hook: StreamProgressHook | None,
+    progress_callback: ProgressCallback | None,
+    chunk_size: int | None = None,
+) -> None:
+    effective_chunk_size = _RANGE_CHUNK_SIZE if chunk_size is None else chunk_size
+    offset = 0
+    total = 0
+    start_time = time.monotonic()
+    last_emit = [0.0]
+    file = None
+    pbar = None
+    try:
+        while True:
+            end_req = offset + effective_chunk_size - 1
+            if total > 0:
+                end_req = min(end_req, total - 1)
+            header = base_header.copy()
+            header["Range"] = f"bytes={offset}-{end_req}"
+            async with client.stream("GET", url, headers=header) as response:
+                if offset == 0:
+                    logger.info(f"下载开始: {url}")
+                    if response.status_code not in (200, 206):
+                        raise httpx.HTTPStatusError(
+                            f"媒体文件获取错误: {response.status_code} {url}->{referer}",
+                            request=response.request,
+                            response=response,
+                        )
+                elif response.status_code != 206:
+                    raise httpx.HTTPStatusError(
+                        f"媒体分片获取错误: {response.status_code} {url}->{referer}",
+                        request=response.request,
+                        response=response,
+                    )
+
+                content_type = response.headers.get("content-type")
+                if content_type is None:
+                    raise httpx.HTTPStatusError(
+                        f"媒体文件获取错误: 无法获取 content-type {url}->{referer}",
+                        request=response.request,
+                        response=response,
+                    )
+                mediatype = content_type.split("/")
+                if mediatype[0] not in ["video", "audio", "application"]:
+                    raise ValueError(f"媒体文件类型错误: {mediatype} {url}->{referer}")
+
+                if response.status_code == 206:
+                    content_range = _parse_content_range(response.headers.get("content-range"))
+                    if content_range is None:
+                        raise httpx.HTTPStatusError(
+                            f"媒体分片获取错误: 无法解析 content-range {url}->{referer}",
+                            request=response.request,
+                            response=response,
+                        )
+                    range_start, range_end, range_total = content_range
+                    if range_start != offset:
+                        raise httpx.HTTPStatusError(
+                            f"媒体分片偏移异常: expected {offset}, got {range_start} {url}->{referer}",
+                            request=response.request,
+                            response=response,
+                        )
+                    if range_total > 0:
+                        total = range_total
+                else:
+                    total = int(response.headers.get("content-length", 0))
+                    range_end = total - 1 if total > 0 else 0
+
+                if file is None:
+                    file = temp_media.open("wb")
+                    desc = f"{response.request.url.host}->{filename}"
+                    pbar = tqdm(total=total, unit_scale=True, unit_divisor=1024, unit="B", desc=desc)
+                    if stream_progress_hook is not None:
+                        await stream_progress_hook(0, total)
+
+                offset, chunk_bytes = await _write_stream_chunks(
+                    response=response,
+                    file=file,
+                    pbar=pbar,
+                    downloaded=offset,
+                    total=total,
+                    start_time=start_time,
+                    last_emit=last_emit,
+                    cancel_event=cancel_event,
+                    stream_progress_hook=stream_progress_hook,
+                    progress_callback=progress_callback,
+                )
+
+                if response.status_code == 200:
+                    break
+                if total > 0 and offset >= total:
+                    break
+                if chunk_bytes == 0:
+                    raise httpx.RemoteProtocolError(
+                        f"媒体分片返回空数据: offset={offset}, total={total}, range_end={range_end}",
+                        request=response.request,
+                    )
+    finally:
+        if pbar is not None:
+            pbar.close()
+        if file is not None:
+            file.close()
 
 
 async def get_media(
@@ -70,6 +242,7 @@ async def get_media(
     progress_callback: ProgressCallback | None = None,
     cancel_event: threading.Event | None = None,
     stream_progress_hook: StreamProgressHook | None = None,
+    use_range_chunks: bool = False,
 ) -> Path | str | None:
     """下载单个媒体文件到本地临时目录，返回本地 Path 或缓存 file_id"""
     if isinstance(url, Path):
@@ -84,10 +257,30 @@ async def get_media(
     try:
         header = BILIBILI_DESKTOP_HEADER.copy()
         header["Referer"] = referer
+        is_article = "/read/" in str(referer)
+        should_chunk = not is_article and (use_range_chunks or _needs_range_chunks(url))
+        if should_chunk:
+            async with timeout(CACHES_TIMER["LOCK"]):
+                await _download_with_range_chunks(
+                    client=client,
+                    url=url,
+                    referer=referer,
+                    filename=filename,
+                    temp_media=temp_media,
+                    base_header=header,
+                    cancel_event=cancel_event,
+                    stream_progress_hook=stream_progress_hook,
+                    progress_callback=progress_callback,
+                )
+            media.unlink(missing_ok=True)
+            temp_media.rename(media)
+            logger.info(f"完成下载: {media}")
+            return media
+
         # Article images may also come from a cache populated before URL validation.
         stream = (
             checked_stream(client, "GET", url, IMAGE_HOSTS, headers=header)
-            if "/read/" in str(referer)
+            if is_article
             else client.stream("GET", url, headers=header)
         )
         async with timeout(CACHES_TIMER["LOCK"]), stream as response:
@@ -108,9 +301,8 @@ async def get_media(
             mediatype = content_type.split("/")
             total = int(response.headers.get("content-length", 0))
             if mediatype[0] in ["video", "audio", "application"]:
-                downloaded = 0
                 start_time = time.monotonic()
-                last_emit = 0.0
+                last_emit = [0.0]
                 if stream_progress_hook is not None:
                     await stream_progress_hook(0, total)
                 with (
@@ -123,24 +315,18 @@ async def get_media(
                         desc=response.request.url.host + "->" + filename,
                     ) as pbar,
                 ):
-                    async for chunk in response.aiter_bytes():
-                        if cancel_event is not None and cancel_event.is_set():
-                            raise asyncio.CancelledError
-                        file.write(chunk)
-                        chunk_len = len(chunk)
-                        downloaded += chunk_len
-                        pbar.update(chunk_len)
-                        now = time.monotonic()
-                        if stream_progress_hook is not None:
-                            await stream_progress_hook(downloaded, total)
-                        elif progress_callback is not None and now - last_emit >= 2.5:
-                            last_emit = now
-                            elapsed = max(0.001, now - start_time)
-                            speed = downloaded / elapsed
-                            eta = (total - downloaded) / speed if total > downloaded and speed > 0 else None
-                            await progress_callback(
-                                format_download_progress("正在下载媒体...", downloaded, total or None, speed, eta)
-                            )
+                    await _write_stream_chunks(
+                        response=response,
+                        file=file,
+                        pbar=pbar,
+                        downloaded=0,
+                        total=total,
+                        start_time=start_time,
+                        last_emit=last_emit,
+                        cancel_event=cancel_event,
+                        stream_progress_hook=stream_progress_hook,
+                        progress_callback=progress_callback,
+                    )
             elif media_check_ignore or mediatype[0] == "image":
                 img = await response.aread()
                 if compression and mediatype[1] in ["jpeg", "png"]:
@@ -234,6 +420,7 @@ async def handle_dash_media(
                 cache_lookup=cache_lookup,
                 cancel_event=cancel_event,
                 stream_progress_hook=_make_hook(fn or str(idx)),
+                use_range_chunks=True,
             )
             for idx, (m, fn) in enumerate(zip(f.media.urls, f.media.filenames, strict=False))
         ]

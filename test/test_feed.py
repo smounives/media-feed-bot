@@ -100,3 +100,57 @@ class TestFeedProperties:
 
     def test_rawurl(self, feed):
         assert feed.rawurl == "https://test.bilibili.com/123"
+
+
+class TestUrlStatusCode:
+    async def test_uses_single_byte_range_and_parses_206_total_size(self, monkeypatch):
+        monkeypatch.delenv("UPOS_DOMAIN", raising=False)
+        captured_ranges = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured_ranges.append(request.headers.get("Range"))
+            assert "buvid=secret" not in str(request.url)
+            return httpx.Response(
+                206,
+                content=b"a",
+                headers={"Content-Range": "bytes 0-0/17844708", "Content-Length": "1"},
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            feed = ConcreteFeed("https://www.bilibili.com/video/av1?p=1", client)
+            url = "https://upos-sz-mirrorcosov.bilivideo.com/test.m4s?a=1&buvid=secret&b=2"
+            size, selected = await feed.test_url_status_code(url, feed.url)
+
+        assert captured_ranges == ["bytes=0-0"]
+        assert size == 17844708
+        assert selected == "https://upos-sz-mirrorcosov.bilivideo.com/test.m4s?a=1&buvid=&b=2"
+
+    async def test_accepts_200_fallback_with_content_length(self, monkeypatch):
+        monkeypatch.delenv("UPOS_DOMAIN", raising=False)
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=b"hello", headers={"Content-Length": "5"})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            feed = ConcreteFeed("https://www.bilibili.com/video/av1?p=1", client)
+            size, selected = await feed.test_url_status_code("https://cdn.example/test.mp4", feed.url)
+
+        assert size == 5
+        assert selected == "https://cdn.example/test.mp4"
+
+    async def test_rejects_567_and_403_and_unknown_206_total(self, monkeypatch):
+        monkeypatch.setenv("UPOS_DOMAIN", "mirror.example")
+        responses = [
+            httpx.Response(567, text="blocked"),
+            httpx.Response(206, content=b"x", headers={"Content-Range": "bytes 0-0/*"}),
+        ]
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return responses.pop(0)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            feed = ConcreteFeed("https://www.bilibili.com/video/av1?p=1", client)
+            size, selected = await feed.test_url_status_code("https://upos-hz-mirrorakam.akamaized.net/v.m4s", feed.url)
+
+        assert size == 0
+        assert selected == "https://upos-hz-mirrorakam.akamaized.net/v.m4s"

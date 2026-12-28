@@ -111,3 +111,42 @@ async def test_handle_dash_media_cache_lookup_uses_merged_filename():
     assert result == ["cached-file-id"]
     assert content.media.filenames == ["CID-1-30080_merged.mp4"]
     assert content.media.merge_streams is False
+
+
+@pytest.mark.asyncio
+async def test_get_media_downloads_bilibili_m4s_with_bounded_range_chunks(monkeypatch, tmp_path):
+    monkeypatch.setattr(download_module, "LOCAL_MEDIA_FILE_PATH", tmp_path)
+    monkeypatch.setattr(download_module, "_RANGE_CHUNK_SIZE", 4)
+    payload = b"0123456789"
+    seen_ranges = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        rng = request.headers.get("Range")
+        seen_ranges.append(rng)
+        if not rng:
+            return httpx.Response(403, text="missing range")
+        start_s, end_s = rng.removeprefix("bytes=").split("-")
+        start = int(start_s)
+        end = min(int(end_s), len(payload) - 1)
+        return httpx.Response(
+            206,
+            content=payload[start : end + 1],
+            headers={
+                "content-type": "video/mp4",
+                "content-range": f"bytes {start}-{end}/{len(payload)}",
+                "content-length": str(end - start + 1),
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        path = await download_module.get_media(
+            client,
+            "https://www.bilibili.com/video/av1?p=1",
+            "https://upos-hz-mirrorakam.akamaized.net/upgcxcode/1/test.m4s",
+            "test.m4s",
+            no_cache=True,
+        )
+
+    assert path == tmp_path / "test.m4s"
+    assert path.read_bytes() == payload
+    assert seen_ranges == ["bytes=0-3", "bytes=4-7", "bytes=8-9"]

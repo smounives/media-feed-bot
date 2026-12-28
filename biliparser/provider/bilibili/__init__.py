@@ -49,6 +49,7 @@ def _feed_to_parsed_content(f: Feed) -> ParsedContent:
             need_download=f.mediaraws,
             merge_streams=f.mediamerge,
             fallback_url=f.mediafallbackurl,
+            meta={"estimated_size_bytes": int(f.mediafilesize)} if f.mediafilesize else {},
         )
 
     comments: list[Comment] = []

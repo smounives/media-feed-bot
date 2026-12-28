@@ -4,7 +4,16 @@ import io
 
 from PIL import Image
 
-from biliparser.utils import compress, escape_markdown, get_filename, logger
+import biliparser.utils as utils_module
+from biliparser.utils import (
+    LOG_DIAGNOSE,
+    LOG_LEVEL,
+    compress,
+    configure_logger,
+    escape_markdown,
+    get_filename,
+    logger,
+)
 
 
 def test_escape_markdown_special_chars():
@@ -72,3 +81,41 @@ def test_compress_fix_ratio_wide():
 
 def test_logger_exists():
     assert logger is not None
+
+
+def test_logger_defaults_are_tightened(monkeypatch):
+    assert LOG_LEVEL == "INFO"
+    assert LOG_DIAGNOSE is False
+    monkeypatch.setenv("LOG_TO_FILE", "1")
+    calls = []
+    monkeypatch.setattr(utils_module.logger, "remove", lambda: None)
+    monkeypatch.setattr(utils_module.logger, "add", lambda sink, **kwargs: calls.append((sink, kwargs)))
+
+    configure_logger()
+
+    assert len(calls) == 2
+    assert calls[0][1]["level"] == "INFO"
+    assert calls[0][1]["diagnose"] is False
+    assert calls[1][0] == "bili_feed.log"
+    assert calls[1][1]["level"] == "INFO"
+    assert calls[1][1]["diagnose"] is False
+
+
+def test_logger_info_hides_debug_and_redacts_locals():
+    buf = io.StringIO()
+    sink_id = logger.add(buf, level="INFO", backtrace=True, diagnose=False)
+    try:
+        logger.debug("debug-hidden-message")
+        logger.info("info-visible-message")
+        try:
+            local_marker = "should-not-leak-in-traceback"
+            raise RuntimeError(f"boom {len(local_marker)}")
+        except RuntimeError:
+            logger.exception("caught")
+    finally:
+        logger.remove(sink_id)
+
+    output = buf.getvalue()
+    assert "debug-hidden-message" not in output
+    assert "info-visible-message" in output
+    assert "should-not-leak-in-traceback" not in output

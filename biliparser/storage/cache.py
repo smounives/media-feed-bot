@@ -9,6 +9,42 @@ import redis.asyncio as redis
 
 LOCAL_FILE_PATH = Path(os.environ.get("LOCAL_TEMP_FILE_PATH", str(Path.cwd())))
 
+_MEDIA_CACHE_PREFIXES = (
+    "video:",
+    "bangumi:",
+    "audio:",
+    "opus:",
+    "live:",
+    "read:",
+    "new_reply:",
+    "ytdlp:info:",
+)
+
+
+def _is_media_cache_key(key: str | bytes) -> bool:
+    name = key.decode("utf-8", errors="ignore") if isinstance(key, bytes) else str(key)
+    return name.startswith(_MEDIA_CACHE_PREFIXES)
+
+
+async def clear_all_cache(cache: Any | None = None) -> int:
+    """Clear parsed link/media cache entries in Redis/FakeRedis without touching login state, limits, or locks."""
+    store = RedisCache() if cache is None else cache
+    if hasattr(store, "scan_iter"):
+        to_delete = [key async for key in store.scan_iter("*") if _is_media_cache_key(key)]
+        deleted = 0
+        for i in range(0, len(to_delete), 500):
+            batch = to_delete[i : i + 500]
+            if batch:
+                result = await store.delete(*batch)
+                deleted += int(result) if isinstance(result, int) else len(batch)
+        return deleted
+    if hasattr(store, "cache") and isinstance(store.cache, dict):
+        to_delete = [k for k in list(store.cache) if isinstance(k, str) and _is_media_cache_key(k)]
+        for k in to_delete:
+            await store.delete(k)
+        return len(to_delete)
+    return 0
+
 
 class FakeLock:
     def __init__(self, store, lock_key, timeout=10):

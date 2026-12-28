@@ -37,6 +37,7 @@ from ...uploader.progress import (
 from ...uploader.video_postprocess import PostprocessCancelled, ensure_apple_hevc, is_hevc_preferred
 from ...utils import compress, escape_markdown, logger
 from .. import Provider
+from .fast_dl import FastDownloadCancelled, try_download_youtube_parallel
 from .netease import patch_ytdlp_netease_geo
 from .oauth import has_youtube_oauth, patch_ytdlp_tv_oauth
 from .twitter import patch_ytdlp_twitter_fallback
@@ -210,6 +211,15 @@ def _estimate_size_bytes(fmt: dict, duration: float) -> int:
     tbr = fmt.get("tbr") or fmt.get("vbr") or fmt.get("abr")
     if isinstance(tbr, (int, float)) and tbr > 0 and duration > 0:
         return int(tbr * 125 * duration)
+    return 0
+
+
+def _estimate_fallback_size_bytes(info: dict, fallback_url: str, duration: float) -> int:
+    if not fallback_url:
+        return 0
+    for fmt in info.get("formats") or []:
+        if isinstance(fmt, dict) and fmt.get("url") == fallback_url:
+            return _estimate_size_bytes(fmt, duration)
     return 0
 
 
@@ -681,6 +691,23 @@ def _download_media_sync(
     cancel_event: threading.Event | None = None,
 ) -> tuple[Path, dict]:
     opts = _base_ydl_opts()
+    if _is_youtube_extractor("", url):
+        try:
+            fast_result = try_download_youtube_parallel(
+                url,
+                out_dir,
+                opts,
+                format_spec=format_spec,
+                media_type=media_type,
+                preferred_audio_ext=preferred_audio_ext,
+                progress_callback=progress_callback,
+                cancel_event=cancel_event,
+            )
+            if fast_result is not None:
+                return fast_result
+        except FastDownloadCancelled as err:
+            raise DownloadCancelled(str(err)) from err
+
     opts["outtmpl"] = str(out_dir / "media.%(ext)s")
     opts["format"] = format_spec
     opts["overwrites"] = True
@@ -853,6 +880,11 @@ def _build_parsed_content(
                 "max_height": max_height,
                 "preferred_audio_ext": preferred_audio_ext,
                 "extractor": extractor,
+                **(
+                    {"estimated_size_bytes": est_size}
+                    if (est_size := _estimate_fallback_size_bytes(info, fallback_url, float(duration or 0))) > 0
+                    else {}
+                ),
             },
         )
 

@@ -162,6 +162,28 @@ class UploadQueueManager(ABC):
                 logger.info(f"用户 {user_id} 手动取消了 ({cancelled_count} 个任务)")
             return cancelled_count
 
+    async def cancel_task(self, user_id: int, task_id: str) -> bool:
+        cancelled_task: UploadTask | None = None
+        async with self._lock:
+            user_active = self.active_tasks.get(user_id)
+            if user_active and task_id in user_active:
+                cancelled_task = user_active.pop(task_id)
+                cancelled_task.cancelled = True
+                cancelled_task.cancel_event.set()
+                if not user_active:
+                    del self.active_tasks[user_id]
+            user_proc = self.processing_tasks.get(user_id)
+            if user_proc and task_id in user_proc:
+                proc = user_proc.pop(task_id)
+                proc.cancel()
+                if not user_proc:
+                    del self.processing_tasks[user_id]
+        if cancelled_task is None:
+            return False
+        await self._on_task_cancelled(cancelled_task)
+        logger.info(f"用户 {user_id} 取消了任务 {task_id[:8]}")
+        return True
+
     async def get_user_tasks(self, user_id: int) -> list[str]:
         async with self._lock:
             tasks = self.active_tasks.get(user_id, {})
@@ -330,6 +352,8 @@ class UploadQueueManager(ABC):
                 if isinstance(mediathumb, Path):
                     medias.append(mediathumb)
 
+                if task.cancelled or task.cancel_event.is_set():
+                    raise asyncio.CancelledError
                 result = await self._do_upload(task)
                 if result is not None:
                     await self._do_cache(f, result)

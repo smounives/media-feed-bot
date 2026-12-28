@@ -12,13 +12,21 @@ from PIL import Image
 
 LOCAL_FILE_PATH = Path(os.environ.get("LOCAL_TEMP_FILE_PATH", str(Path.cwd())))
 
+LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").strip().upper() or "INFO"
+LOG_DIAGNOSE = os.environ.get("LOG_DIAGNOSE", "").strip().lower() in ("1", "true", "yes")
+
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 
-logger.remove()
-logger.add(sys.stdout, backtrace=True, diagnose=True)
-if os.environ.get("LOG_TO_FILE"):
-    logger.add("bili_feed.log", backtrace=True, diagnose=True, rotation="1 MB")
+
+def configure_logger(level: str = LOG_LEVEL, diagnose: bool = LOG_DIAGNOSE) -> None:
+    logger.remove()
+    logger.add(sys.stdout, level=level, backtrace=True, diagnose=diagnose)
+    if os.environ.get("LOG_TO_FILE"):
+        logger.add("bili_feed.log", level=level, backtrace=True, diagnose=diagnose, rotation="1 MB")
+
+
+configure_logger()
 
 
 def compress(inpil, size=1280, fix_ratio=False, format="PNG") -> BytesIO:

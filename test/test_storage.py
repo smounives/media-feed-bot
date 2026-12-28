@@ -1,11 +1,11 @@
-"""测试 storage 层 — RedisCache、FakeRedis、FakeLock、TelegramFileCache"""
+"""测试 storage 层 — RedisCache、FakeRedis、FakeLock、TelegramFileCache、clear_all_cache"""
 
 import tempfile
 from pathlib import Path
 
 import pytest
 
-from biliparser.storage.cache import FakeLock, FakeRedis, RedisCache
+from biliparser.storage.cache import FakeLock, FakeRedis, RedisCache, clear_all_cache
 from biliparser.storage.models import TelegramFileCache
 
 
@@ -131,6 +131,59 @@ class TestFakeLock:
             lock = FakeLock(store, "ctx_lock", timeout=10)
             async with lock:
                 pass  # 不应抛异常
+
+
+class TestClearAllCache:
+    @pytest.mark.asyncio
+    async def test_clear_all_cache_fake_redis_preserves_protected_keys(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = FakeRedis()
+            store.cache_file = Path(tmpdir) / "clear_cache.json"
+            store.cache = {"__version": 2}
+            await store.set("credential", "cookies")
+            await store.set("request_limit:60:42", "3")
+            await store.set("upload_lock:abc", "123")
+            await store.set("video:bvid:BV1", "cached")
+            await store.set("playlist_menu:keep", "active")
+            await store.set("custom_login_session", "keep")
+            await store.set("new_reply:1:1", "cached")
+            await store.set("ytdlp:info:1", "cached")
+
+            deleted = await clear_all_cache(store)
+
+            assert deleted == 3
+            assert await store.get("credential") == "cookies"
+            assert await store.get("request_limit:60:42") == "3"
+            assert await store.get("upload_lock:abc") == "123"
+            assert await store.get("playlist_menu:keep") == "active"
+            assert await store.get("custom_login_session") == "keep"
+            assert await store.get("video:bvid:BV1") is None
+            assert await store.get("new_reply:1:1") is None
+            assert await store.get("ytdlp:info:1") is None
+
+    @pytest.mark.asyncio
+    async def test_clear_all_cache_real_redis_bytes_keys(self):
+        deleted_batches = []
+
+        class MockRedis:
+            async def scan_iter(self, pattern="*"):
+                for k in [
+                    b"credential",
+                    b"request_limit:60:1",
+                    b"upload_lock:x",
+                    b"video:aid:123",
+                    b"playlist_menu:m1",
+                ]:
+                    yield k
+
+            async def delete(self, *keys):
+                deleted_batches.append(list(keys))
+                return len(keys)
+
+        deleted = await clear_all_cache(MockRedis())
+
+        assert deleted == 1
+        assert deleted_batches == [[b"video:aid:123"]]
 
 
 class TestRedisCacheSingleton:

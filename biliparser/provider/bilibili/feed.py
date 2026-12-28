@@ -19,6 +19,15 @@ from .api import (
     bili_api_request,
 )
 
+_CONTENT_RANGE_TOTAL_RE = re.compile(r"/(\d+)$")
+
+
+def _parse_content_range_total(content_range: str | None) -> int:
+    if not content_range:
+        return 0
+    match = _CONTENT_RANGE_TOTAL_RE.search(content_range.strip())
+    return int(match.group(1)) if match else 0
+
 
 class Feed(ABC):
     user: str = ""
@@ -45,6 +54,8 @@ class Feed(ABC):
     async def test_url_status_code(self, url, referer):
         header = BILIBILI_DESKTOP_HEADER.copy()
         header["Referer"] = referer
+        # B 站海外 CDN（如 cosov/akamai）对无 Range 的请求返回 567/403，探测时统一使用 1 字节 Range
+        header["Range"] = "bytes=0-0"
         select_urls = [url]
         upos_domain = os.environ.get("UPOS_DOMAIN")
         if upos_domain:
@@ -59,6 +70,11 @@ class Feed(ABC):
             try:
                 select_url = re.sub(r"&buvid=[^&]+", "&buvid=", select_url)  ## 清除buvid参数
                 async with self.client.stream("GET", select_url, headers=header) as response:
+                    if response.status_code == 206:
+                        size = _parse_content_range_total(response.headers.get("Content-Range"))
+                        if size > 0:
+                            return size, select_url
+                        continue
                     if response.status_code != 200:
                         continue
                     return int(response.headers.get("Content-Length", 0)), select_url
